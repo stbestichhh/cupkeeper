@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
-#include <string.h>
 #include <errno.h>
 #include <signal.h>
 
@@ -49,13 +48,14 @@ static int is_approved(int fd, int argc, char **argv) {
     uid_t uid;
     gid_t gid;
     if (getpeereid(fd, &uid, &gid) != 0) return 0;
-    for (int i = 2; i < argc; i++) {
+    for (int i = 1; i < argc; i++) {
         if (strtoul(argv[i], NULL, 10) == uid) return 1;
     }
     return 0;
 }
 
-static int run_daemon(int argc, char **argv) {
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     int *fds = NULL;
     size_t count = 0;
     if (launch_activate_socket("CupkeeperSocket", &fds, &count) != 0 || count == 0) return 1;
@@ -68,10 +68,4 @@ static int run_daemon(int argc, char **argv) {
         if (is_approved(client, argc, argv)) handle_client(client);
         else close(client);
     }
-}
-
-int main(int argc, char **argv) {
-    signal(SIGPIPE, SIG_IGN);
-    if (argc >= 2 && strcmp(argv[1], "--daemon") == 0) return run_daemon(argc, argv);
-    return 2;
 }

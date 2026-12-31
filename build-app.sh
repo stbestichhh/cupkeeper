@@ -14,9 +14,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Library/
 /usr/bin/clang -arch arm64 -arch x86_64 -O2 -Wall -Wextra "$ROOT/Sources/Helper/CupkeeperHelper.c" -o "$HELPER"
 cp "$ROOT/Resources/app.cupkeeper.helper.plist" "$DAEMON_PLIST"
 /usr/bin/shasum -a 256 "$HELPER" "$DAEMON_PLIST" | /usr/bin/cut -c 1-64 > "$CHECKSUMS"
-EMBED_CHECKSUMS=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __helper_sums -Xlinker "$CHECKSUMS")
-/usr/bin/swiftc -target arm64-apple-macosx13.0 -parse-as-library -O "${EMBED_CHECKSUMS[@]}" -module-cache-path "$MODULE_CACHE" -o "$ROOT/build/Cupkeeper.arm64" "$ROOT/Sources/Cupkeeper/main.swift"
-/usr/bin/swiftc -target x86_64-apple-macosx13.0 -parse-as-library -O "${EMBED_CHECKSUMS[@]}" -module-cache-path "$MODULE_CACHE" -o "$ROOT/build/Cupkeeper.x86_64" "$ROOT/Sources/Cupkeeper/main.swift"
+for ARCH in arm64 x86_64; do
+    /usr/bin/swiftc -target "$ARCH-apple-macosx13.0" -parse-as-library -O -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __helper_sums -Xlinker "$CHECKSUMS" -module-cache-path "$MODULE_CACHE" -o "$ROOT/build/Cupkeeper.$ARCH" "$ROOT/Sources/Cupkeeper/main.swift"
+done
 /usr/bin/lipo -create "$ROOT/build/Cupkeeper.arm64" "$ROOT/build/Cupkeeper.x86_64" -output "$APP/Contents/MacOS/Cupkeeper"
 /usr/bin/swiftc -module-cache-path "$MODULE_CACHE" -o "$ROOT/build/make-cupkeeper-icon" "$ROOT/Scripts/make-icon.swift"
 "$ROOT/build/make-cupkeeper-icon" "$ROOT/Resources/Cupkeeper.png" "$APP/Contents/Resources/Cupkeeper.icns"

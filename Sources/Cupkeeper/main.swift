@@ -1,11 +1,11 @@
 import AppKit
 import Foundation
 import Darwin
-import IOKit.pwr_mgt
 import MachO
 
-private let installedHelperPath = "/Library/PrivilegedHelperTools/app.cupkeeper.helper"
-private let installedDaemonPath = "/Library/LaunchDaemons/app.cupkeeper.helper.plist"
+private let helperLabel = "app.cupkeeper.helper"
+private let installedHelperPath = "/Library/PrivilegedHelperTools/\(helperLabel)"
+private let installedDaemonPath = "/Library/LaunchDaemons/\(helperLabel).plist"
 private let helperSocketPath = "/var/run/cupkeeper.sock"
 
 private enum SleepState {
@@ -19,18 +19,22 @@ private struct HelperError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-private func readSleepState() -> SleepState {
+private func runProcess(_ path: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-    process.arguments = ["-g"]
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
     let output = Pipe()
     process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    do { try process.run() } catch { return .unknown }
+    process.standardError = output
+    try process.run()
     let data = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    guard process.terminationStatus == 0 else { return .unknown }
-    return parseSleepState(String(decoding: data, as: UTF8.self))
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+private func readSleepState() -> SleepState {
+    guard let result = try? runProcess("/usr/bin/pmset", ["-g"]), result.status == 0 else { return .unknown }
+    return parseSleepState(result.output)
 }
 
 private func parseSleepState(_ text: String) -> SleepState {
@@ -96,13 +100,11 @@ private func approvedUsers() -> [uid_t] {
     let plist = FileManager.default.contents(atPath: installedDaemonPath)
         .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) } as? [String: Any]
     let arguments = plist?["ProgramArguments"] as? [String] ?? []
-    return Set(arguments.dropFirst(2).compactMap { uid_t($0) } + [getuid()]).sorted()
+    return Set(arguments.compactMap { uid_t($0) } + [getuid()]).sorted()
 }
 
 private func installScript(helper: String, launchDaemon: String, checksums: (helper: String, launchDaemon: String), users: [uid_t]) -> String {
-    let arguments = [installedHelperPath, "--daemon"] + users.map(String.init)
-    let argumentsJSON = "[" + arguments.map { "\"\($0)\"" }.joined(separator: ",") + "]"
-    return """
+    """
     set -e
     fail() { echo "$1" >&2; exit 1; }
     checksum() { /usr/bin/env -i /usr/bin/shasum -a 256 < "$1" | /usr/bin/cut -c 1-64; }
@@ -114,8 +116,10 @@ private func installScript(helper: String, launchDaemon: String, checksums: (hel
     /usr/bin/install -o root -g wheel -m 644 \(shellQuote(launchDaemon)) "$staging/daemon.plist"
     [ "$(checksum "$staging/helper")" = \(checksums.helper) ] || fail "The bundled helper was changed after Cupkeeper was built, so it was not installed."
     [ "$(checksum "$staging/daemon.plist")" = \(checksums.launchDaemon) ] || fail "The bundled helper settings were changed after Cupkeeper was built, so the helper was not installed."
-    /usr/bin/plutil -replace ProgramArguments -json '\(argumentsJSON)' "$staging/daemon.plist"
-    service=system/app.cupkeeper.helper
+    for uid in \(users.map(String.init).joined(separator: " ")); do
+        /usr/bin/plutil -insert ProgramArguments -string "$uid" -append "$staging/daemon.plist"
+    done
+    service=system/\(helperLabel)
     /bin/launchctl bootout "$service" >/dev/null 2>&1 || true
     tries=0
     while /bin/launchctl print "$service" >/dev/null 2>&1; do
@@ -148,11 +152,16 @@ private struct CupkeeperApp {
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusView: StatusItemView!
-    private var sleepState: SleepState = .unknown
-    private var isRunningCommand = false { didSet { if isRunningCommand { commandCount += 1 } } }
+    private var sleepState: SleepState = .unknown {
+        didSet {
+            keepDisplayAwake(sleepState == .enabled)
+            updateStatusItem()
+        }
+    }
+    private var isRunningCommand = false
     private var commandCount = 0
     private var isQuitting = false
-    private var displayAssertion = IOPMAssertionID(kIOPMNullAssertionID)
+    private var displayActivity: NSObjectProtocol?
     private var helperInstalled: Bool {
         [installedHelperPath, installedDaemonPath].contains { FileManager.default.fileExists(atPath: $0) }
     }
@@ -178,16 +187,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             if readSleepState() != .disabled { try self.changeSetting(enabled: false) }
             return .disabled
         }, completion: { error in
-            self.isQuitting = self.sleepState == .disabled || self.confirmQuit(after: error)
+            if let error, self.sleepState != .disabled { self.isQuitting = self.confirmQuit(after: error) }
             NSApp.reply(toApplicationShouldTerminate: self.isQuitting)
         })
     }
 
-    private func confirmQuit(after error: Error?) -> Bool {
+    private func confirmQuit(after error: Error) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Cupkeeper couldn't turn sleep prevention off"
-        alert.informativeText = [error?.localizedDescription, "If you quit now, this Mac won't sleep until you turn the setting off."]
-            .compactMap { $0 }.joined(separator: "\n\n")
+        alert.informativeText = error.localizedDescription + "\n\nIf you quit now, this Mac won't sleep until you turn the setting off."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Keep Open")
         alert.addButton(withTitle: "Quit Anyway")
@@ -263,16 +271,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runCommand(_ work: @escaping () throws -> SleepState, completion: ((Error?) -> Void)? = nil) {
         guard !isRunningCommand else { return }
         isRunningCommand = true
-        statusView.isBusy = true
+        commandCount += 1
         DispatchQueue.global(qos: .userInitiated).async {
-            var state = SleepState.unknown
-            var failure: Error?
-            do { state = try work() } catch { failure = error; state = readSleepState() }
-            onMain { [state, failure] in
+            let state: SleepState
+            let failure: Error?
+            do { state = try work(); failure = nil } catch { state = readSleepState(); failure = error }
+            onMain {
                 self.isRunningCommand = false
-                self.statusView.isBusy = false
                 self.sleepState = state
-                self.updateStatusItem()
                 if let completion { return completion(failure) }
                 let quitIsWaiting = self.isQuitting
                 if let failure { self.showHelperFailure(failure) }
@@ -302,7 +308,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installHelper() throws {
         let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
         let helper = contents.appendingPathComponent("Library/LaunchServices/CupkeeperHelper").path
-        let launchDaemon = contents.appendingPathComponent("Library/LaunchDaemons/app.cupkeeper.helper.plist").path
+        let launchDaemon = contents.appendingPathComponent("Library/LaunchDaemons/\(helperLabel).plist").path
         guard FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: launchDaemon) else {
             throw HelperError("Cupkeeper can't find its bundled helper. If you moved the app, quit it and open it again from its new location.")
         }
@@ -318,24 +324,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func uninstallHelper() throws {
-        let daemonPath = installedDaemonPath
-        let helperPath = installedHelperPath
-        try runAsAdministrator("/usr/bin/pmset -a disablesleep 0 && { /bin/launchctl bootout system \(daemonPath) >/dev/null 2>&1 || true; /bin/rm -f \(daemonPath) \(helperPath) \(helperSocketPath); }")
+        try runAsAdministrator("/usr/bin/pmset -a disablesleep 0 && { /bin/launchctl bootout system/\(helperLabel) >/dev/null 2>&1 || true; /bin/rm -f \(installedDaemonPath) \(installedHelperPath) \(helperSocketPath); }")
     }
 
     private func runAsAdministrator(_ command: String) throws {
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "do shell script \"\(escaped)\" with administrator privileges"]
-        let output = Pipe()
-        process.standardError = output
-        process.standardOutput = output
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let details = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = try runProcess("/usr/bin/osascript", [
+            "-e", "on run argv",
+            "-e", "do shell script (item 1 of argv) with administrator privileges",
+            "-e", "end run",
+            command
+        ])
+        guard result.status == 0 else {
+            let details = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             throw HelperError(details.isEmpty ? "macOS did not complete the administrator command." : details)
         }
     }
@@ -350,35 +350,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshState(completion: (() -> Void)? = nil) {
         let commandCount = commandCount
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .utility).async {
             let state = readSleepState()
             onMain {
-                guard let self, self.commandCount == commandCount else { return }
+                guard self.commandCount == commandCount else { return }
                 self.sleepState = state
-                self.updateStatusItem()
                 completion?()
             }
         }
     }
 
     private func keepDisplayAwake(_ awake: Bool) {
-        let isHeld = displayAssertion != IOPMAssertionID(kIOPMNullAssertionID)
-        guard awake != isHeld else { return }
-        if awake {
-            IOPMAssertionCreateWithName(
-                kIOPMAssertPreventUserIdleDisplaySleep as CFString,
-                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "Cupkeeper sleep prevention is on" as CFString,
-                &displayAssertion
-            )
-        } else {
-            IOPMAssertionRelease(displayAssertion)
-            displayAssertion = IOPMAssertionID(kIOPMNullAssertionID)
+        if awake, displayActivity == nil {
+            displayActivity = ProcessInfo.processInfo.beginActivity(options: .idleDisplaySleepDisabled, reason: "Cupkeeper sleep prevention is on")
+        } else if !awake, let activity = displayActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            displayActivity = nil
         }
     }
 
     private func updateStatusItem() {
-        keepDisplayAwake(sleepState == .enabled)
         statusView.state = sleepState
         switch sleepState {
         case .enabled: statusItem.button?.toolTip = "Cupkeeper: sleep prevention on"
@@ -394,7 +385,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
 private final class StatusItemView: NSView {
     var state: SleepState = .unknown { didSet { needsDisplay = true } }
-    var isBusy = false { didSet { needsDisplay = true } }
     var onPrimaryClick: (() -> Void)?
     var onSecondaryClick: (() -> Void)?
 
