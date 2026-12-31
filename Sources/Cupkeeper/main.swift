@@ -18,7 +18,6 @@ private struct HelperError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// Reads the live setting from pmset. This blocks, so call it off the main thread.
 private func readSleepState() -> SleepState {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
@@ -33,7 +32,6 @@ private func readSleepState() -> SleepState {
     return parseSleepState(String(decoding: data, as: UTF8.self))
 }
 
-/// pmset leaves out the SleepDisabled line until the setting is first changed, so no line means off.
 private func parseSleepState(_ text: String) -> SleepState {
     for line in text.split(whereSeparator: \.isNewline) {
         let parts = line.split(whereSeparator: \.isWhitespace)
@@ -42,8 +40,6 @@ private func parseSleepState(_ text: String) -> SleepState {
     return .disabled
 }
 
-/// Runs `work` on the main thread, even while earlier work is waiting in an alert or in AppKit's quit loop.
-/// DispatchQueue.main would hold it back until that earlier work returned.
 private func onMain(_ work: @escaping () -> Void) {
     RunLoop.main.perform(inModes: [.common], block: work)
     CFRunLoopWakeUp(CFRunLoopGetMain())
@@ -57,7 +53,6 @@ private enum HelperReply {
     case done, failed, unreachable, timedOut
 }
 
-/// Sends one request to the installed helper and waits for its answer. This blocks, so call it off the main thread.
 private func sendToHelper(_ request: HelperRequest, timeout seconds: Int) -> HelperReply {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return .unreachable }
@@ -87,7 +82,6 @@ private func shellQuote(_ value: String) -> String {
     "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
-/// SHA-256 sums of the bundled helper and its launchd plist. build-app.sh links them into this binary.
 private func bundledChecksums() -> (helper: String, launchDaemon: String)? {
     let header = #dsohandle.assumingMemoryBound(to: mach_header_64.self)
     var size: UInt = 0
@@ -97,7 +91,6 @@ private func bundledChecksums() -> (helper: String, launchDaemon: String)? {
     return (String(sums[0]), String(sums[1]))
 }
 
-/// Accounts that may use the helper: the ones already approved, plus this one.
 private func approvedUsers() -> [uid_t] {
     let plist = FileManager.default.contents(atPath: installedDaemonPath)
         .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) } as? [String: Any]
@@ -105,8 +98,6 @@ private func approvedUsers() -> [uid_t] {
     return Set(arguments.dropFirst(2).compactMap { uid_t($0) } + [getuid()]).sorted()
 }
 
-/// The app bundle is writable by the user, so the files are copied into a root-only directory
-/// and checked there, where nothing running as the user can swap them.
 private func installScript(helper: String, launchDaemon: String, checksums: (helper: String, launchDaemon: String), users: [uid_t]) -> String {
     let arguments = [installedHelperPath, "--daemon"] + users.map(String.init)
     let argumentsJSON = "[" + arguments.map { "\"\($0)\"" }.joined(separator: ",") + "]"
@@ -125,7 +116,6 @@ private func installScript(helper: String, launchDaemon: String, checksums: (hel
     /usr/bin/plutil -replace ProgramArguments -json '\(argumentsJSON)' "$staging/daemon.plist"
     service=system/app.cupkeeper.helper
     /bin/launchctl bootout "$service" >/dev/null 2>&1 || true
-    # bootout can return before the old helper is gone, and bootstrap fails until it is.
     tries=0
     while /bin/launchctl print "$service" >/dev/null 2>&1; do
         tries=$((tries + 1))
@@ -161,7 +151,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isRunningCommand = false { didSet { if isRunningCommand { commandCount += 1 } } }
     private var commandCount = 0
     private var isQuitting = false
-    /// Checked on disk, because a cancelled or failed command says nothing about whether the helper is there.
     private var helperInstalled: Bool {
         [installedHelperPath, installedDaemonPath].contains { FileManager.default.fileExists(atPath: $0) }
     }
@@ -178,12 +167,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isQuitting else { return .terminateCancel }
         isQuitting = true
-        // A command that is still running starts the reset when it finishes.
         if !isRunningCommand { resetBeforeQuitting() }
         return .terminateLater
     }
 
-    /// Turns sleep prevention off if it is really on, then lets the app quit.
     private func resetBeforeQuitting() {
         runCommand({
             if readSleepState() != .disabled { try self.changeSetting(enabled: false) }
@@ -258,7 +245,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         case .enabled: disableSleepPrevention()
         case .disabled: enableSleepPrevention()
         case .unknown:
-            // Don't guess: read the setting again, and let the user pick from the menu if that fails too.
             refreshState {
                 if self.sleepState == .unknown { self.showMenu() } else { self.toggleSleepPrevention() }
             }
@@ -272,8 +258,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Runs blocking helper work off the main thread. `work` returns the setting it left behind;
-    /// if it fails, the real setting is read again. Failures are shown unless `completion` takes them.
     private func runCommand(_ work: @escaping () throws -> SleepState, completion: ((Error?) -> Void)? = nil) {
         guard !isRunningCommand else { return }
         isRunningCommand = true
@@ -288,7 +272,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.sleepState = state
                 self.updateStatusItem()
                 if let completion { return completion(failure) }
-                // Checked before the alert, because a quit requested while it is open starts its own reset.
                 let quitIsWaiting = self.isQuitting
                 if let failure { self.showHelperFailure(failure) }
                 if quitIsWaiting { self.resetBeforeQuitting() }
@@ -298,7 +281,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func changeSetting(enabled: Bool) throws {
         let request = enabled ? HelperRequest.enable : .disable
-        // Generous, because the helper only answers once pmset has finished.
         var reply = sendToHelper(request, timeout: 30)
         if reply == .unreachable {
             try installHelper()
@@ -309,7 +291,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         case .failed: throw HelperError("macOS rejected the change to the sleep setting.")
         case .unreachable: throw HelperError("The helper did not respond to the power-setting request.")
         case .timedOut:
-            // The change may have gone through without an answer, so trust the setting itself.
             guard readSleepState() == (enabled ? .enabled : .disabled) else {
                 throw HelperError("The helper took too long to answer. Try again, or choose Update Privileged Helper… from the menu.")
             }
@@ -370,7 +351,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let state = readSleepState()
             onMain {
-                // A command that started after this read knows the setting better.
                 guard let self, self.commandCount == commandCount else { return }
                 self.sleepState = state
                 self.updateStatusItem()
@@ -410,7 +390,6 @@ private final class StatusItemView: NSView {
         guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Cupkeeper")?.withSymbolConfiguration(configuration) else { return }
         image.isTemplate = !isEnabled
 
-        // Keep both states centered in the status item, with a slightly larger glyph.
         let imageRect = NSRect(x: -1, y: 1, width: 24, height: 20)
         image.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: isEnabled ? 1 : (state == .disabled ? 0.48 : 1))
     }

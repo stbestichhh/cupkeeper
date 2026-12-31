@@ -30,7 +30,6 @@ static int set_sleep_prevention(int enabled) {
 }
 
 static void handle_client(int fd) {
-    // Clients are served one at a time, so a silent one must not hold up the rest.
     struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -46,7 +45,6 @@ static void handle_client(int fd) {
     close(fd);
 }
 
-// The launchd plist lists the approved user IDs after --daemon.
 static int is_approved(int fd, int argc, char **argv) {
     uid_t uid;
     gid_t gid;

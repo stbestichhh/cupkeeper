@@ -13,7 +13,6 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Library/LaunchServices" "$APP/Contents/Library/LaunchDaemons" "$MODULE_CACHE"
 /usr/bin/clang -arch arm64 -arch x86_64 -O2 -Wall -Wextra "$ROOT/Sources/Helper/CupkeeperHelper.c" -o "$HELPER"
 cp "$ROOT/Resources/app.cupkeeper.helper.plist" "$DAEMON_PLIST"
-# The app checks the helper against these sums before it installs anything as root.
 /usr/bin/shasum -a 256 "$HELPER" "$DAEMON_PLIST" | /usr/bin/cut -c 1-64 > "$CHECKSUMS"
 EMBED_CHECKSUMS=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __helper_sums -Xlinker "$CHECKSUMS")
 /usr/bin/swiftc -target arm64-apple-macosx13.0 -parse-as-library -O "${EMBED_CHECKSUMS[@]}" -module-cache-path "$MODULE_CACHE" -o "$ROOT/build/Cupkeeper.arm64" "$ROOT/Sources/Cupkeeper/main.swift"
