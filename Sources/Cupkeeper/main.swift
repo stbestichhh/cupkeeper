@@ -151,7 +151,6 @@ private struct CupkeeperApp {
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private var statusView: StatusItemView!
     private var sleepState: SleepState = .unknown {
         didSet {
             keepDisplayAwake(sleepState == .enabled)
@@ -168,11 +167,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusView = StatusItemView(frame: NSRect(x: 0, y: 0, width: 22, height: 20))
-        statusView.onPrimaryClick = { [weak self] in self?.showMenu() }
-        statusView.onSecondaryClick = { [weak self] in self?.toggleSleepPrevention() }
-        statusItem.view = statusView
+        let button = statusItem.button
+        button?.image = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .medium))
+        button?.target = self
+        button?.action = #selector(statusItemClicked)
+        button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        updateStatusItem()
         refreshState()
+    }
+
+    @objc private func statusItemClicked() {
+        let event = NSApp.currentEvent
+        let isControlClick = event?.type == .leftMouseDown && event?.modifierFlags.contains(.control) == true
+        if event?.type == .rightMouseDown || isControlClick { toggleSleepPrevention() } else { showMenu() }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -225,7 +233,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "Exit Cupkeeper", action: #selector(quit), keyEquivalent: "q"))
         for item in menu.items where item.action != nil { item.target = self }
 
-        statusView.present(menu)
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
     }
 
     @objc private func enableSleepPrevention() {
@@ -370,51 +380,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusItem() {
-        statusView.state = sleepState
+        let description: String
         switch sleepState {
-        case .enabled: statusItem.button?.toolTip = "Cupkeeper: sleep prevention on"
-        case .disabled: statusItem.button?.toolTip = "Cupkeeper: sleep prevention off"
-        case .unknown: statusItem.button?.toolTip = "Cupkeeper: sleep state unavailable"
+        case .enabled: description = "Cupkeeper: sleep prevention on"
+        case .disabled: description = "Cupkeeper: sleep prevention off"
+        case .unknown: description = "Cupkeeper: sleep state unavailable"
         }
+        statusItem.button?.appearsDisabled = sleepState != .enabled
+        statusItem.button?.toolTip = description
+        statusItem.button?.cell?.setAccessibilityLabel(description)
     }
 
     @objc private func quit() {
         NSApplication.shared.terminate(nil)
     }
-}
-
-private final class StatusItemView: NSView {
-    var state: SleepState = .unknown { didSet { needsDisplay = true } }
-    var onPrimaryClick: (() -> Void)?
-    var onSecondaryClick: (() -> Void)?
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let isEnabled = state == .enabled
-        let symbol = "cup.and.saucer.fill"
-        let baseConfiguration = NSImage.SymbolConfiguration(pointSize: 19, weight: .medium)
-        let configuration = isEnabled
-            ? baseConfiguration.applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
-            : baseConfiguration
-        guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Cupkeeper")?.withSymbolConfiguration(configuration) else { return }
-        image.isTemplate = !isEnabled
-
-        let imageRect = NSRect(x: -1, y: 1, width: 24, height: 20)
-        image.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: isEnabled ? 1 : (state == .disabled ? 0.48 : 1))
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) { onSecondaryClick?() }
-        else { onPrimaryClick?() }
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        onSecondaryClick?()
-    }
-
-    func present(_ menu: NSMenu) {
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: bounds.maxY), in: self)
-    }
-
-    override var mouseDownCanMoveWindow: Bool { false }
 }
