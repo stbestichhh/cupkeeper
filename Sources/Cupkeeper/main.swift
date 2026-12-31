@@ -2,6 +2,9 @@ import AppKit
 import Foundation
 import Darwin
 
+private let installedHelperPath = "/Library/PrivilegedHelperTools/app.cupkeeper.helper"
+private let installedDaemonPath = "/Library/LaunchDaemons/app.cupkeeper.helper.plist"
+
 private enum SleepState {
     case enabled
     case disabled
@@ -48,7 +51,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusView: StatusItemView!
     private var sleepState: SleepState = .unknown
     private var isRunningCommand = false
-    private var helperInstalled = false
+    /// Checked on disk, because a cancelled or failed command says nothing about whether the helper is there.
+    private var helperInstalled: Bool {
+        [installedHelperPath, installedDaemonPath].contains { FileManager.default.fileExists(atPath: $0) }
+    }
     private var helperFailureDetails = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -57,10 +63,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         statusView.onPrimaryClick = { [weak self] in self?.showMenu() }
         statusView.onSecondaryClick = { [weak self] in self?.toggleSleepPrevention() }
         statusItem.view = statusView
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let installed = self?.helperCommand(["--ping"]) ?? false
-            DispatchQueue.main.async { self?.helperInstalled = installed }
-        }
         refreshState()
     }
 
@@ -125,7 +127,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.isRunningCommand = false
                 self.statusView.isBusy = false
-                self.helperInstalled = success
                 if !success {
                     self.showHelperFailure()
                 }
@@ -144,7 +145,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.isRunningCommand = false
                 self.statusView.isBusy = false
                 if success {
-                    self.helperInstalled = false
                     self.sleepState = .disabled
                     self.updateStatusItem()
                 } else {
@@ -177,7 +177,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.isRunningCommand = false
                 self.statusView.isBusy = false
-                self.helperInstalled = success
                 if success {
                     self.helperFailureDetails = ""
                     self.sleepState = enabled ? .enabled : .disabled
@@ -213,9 +212,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let daemonPath = "/Library/LaunchDaemons/app.cupkeeper.helper.plist"
+        let daemonPath = installedDaemonPath
         let allowedUID = String(getuid())
-        let command = "/bin/launchctl bootout system \(quote(daemonPath)) >/dev/null 2>&1 || true; /usr/bin/install -o root -g wheel -m 755 \(quote(helper)) /Library/PrivilegedHelperTools/app.cupkeeper.helper && /usr/bin/install -o root -g wheel -m 644 \(quote(launchDaemon)) \(quote(daemonPath)) && /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(allowedUID) \(quote(daemonPath)) && /bin/launchctl bootstrap system \(quote(daemonPath))"
+        let command = "/bin/launchctl bootout system \(quote(daemonPath)) >/dev/null 2>&1 || true; /usr/bin/install -o root -g wheel -m 755 \(quote(helper)) \(quote(installedHelperPath)) && /usr/bin/install -o root -g wheel -m 644 \(quote(launchDaemon)) \(quote(daemonPath)) && /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(allowedUID) \(quote(daemonPath)) && /bin/launchctl bootstrap system \(quote(daemonPath))"
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -245,8 +244,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func uninstallHelper() -> Bool {
-        let daemonPath = "/Library/LaunchDaemons/app.cupkeeper.helper.plist"
-        let helperPath = "/Library/PrivilegedHelperTools/app.cupkeeper.helper"
+        let daemonPath = installedDaemonPath
+        let helperPath = installedHelperPath
         let command = "/usr/bin/pmset -a disablesleep 0 && { /bin/launchctl bootout system \(daemonPath) >/dev/null 2>&1 || true; /bin/rm -f \(daemonPath) \(helperPath) /var/run/cupkeeper.sock; }"
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let process = Process()
