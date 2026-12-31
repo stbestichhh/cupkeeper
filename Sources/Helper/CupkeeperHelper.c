@@ -1,6 +1,5 @@
 #include <launch.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <fcntl.h>
@@ -61,31 +60,8 @@ static int run_daemon(void) {
     }
 }
 
-static int send_request(char request) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return 1;
-    struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    struct sockaddr_un address;
-    memset(&address, 0, sizeof(address));
-    address.sun_family = AF_UNIX;
-    strlcpy(address.sun_path, "/var/run/cupkeeper.sock", sizeof(address.sun_path));
-    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || write(fd, &request, 1) != 1) {
-        close(fd);
-        return 1;
-    }
-    char response = 0;
-    int result = read(fd, &response, 1) == 1 && response == '1' ? 0 : 1;
-    close(fd);
-    return result;
-}
-
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 2 && strcmp(argv[1], "--daemon") == 0) return run_daemon();
-    if (argc == 2 && strcmp(argv[1], "--enable") == 0) return send_request('1');
-    if (argc == 2 && strcmp(argv[1], "--disable") == 0) return send_request('0');
-    if (argc == 2 && strcmp(argv[1], "--ping") == 0) return send_request('P');
     return 2;
 }

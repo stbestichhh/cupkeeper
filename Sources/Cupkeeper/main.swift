@@ -5,6 +5,7 @@ import MachO
 
 private let installedHelperPath = "/Library/PrivilegedHelperTools/app.cupkeeper.helper"
 private let installedDaemonPath = "/Library/LaunchDaemons/app.cupkeeper.helper.plist"
+private let helperSocketPath = "/var/run/cupkeeper.sock"
 
 private enum SleepState {
     case enabled
@@ -39,6 +40,40 @@ private func parseSleepState(_ text: String) -> SleepState {
         if parts.first == "SleepDisabled" { return parts.dropFirst().first == "1" ? .enabled : .disabled }
     }
     return .disabled
+}
+
+private enum HelperRequest: Character {
+    case ping = "P", enable = "1", disable = "0"
+}
+
+private enum HelperReply {
+    case done, failed, unreachable, timedOut
+}
+
+/// Sends one request to the installed helper and waits for its answer. This blocks, so call it off the main thread.
+private func sendToHelper(_ request: HelperRequest, timeout seconds: Int) -> HelperReply {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return .unreachable }
+    defer { close(fd) }
+    var noSignal: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+    var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: helperSocketPath.utf8) }
+    let connected = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    var byte = request.rawValue.asciiValue!
+    guard connected == 0, write(fd, &byte, 1) == 1 else { return .unreachable }
+    var reply: UInt8 = 0
+    let count = read(fd, &reply, 1)
+    if count < 0, errno == EAGAIN { return .timedOut }
+    guard count == 1 else { return .unreachable }
+    return reply == UInt8(ascii: "1") ? .done : .failed
 }
 
 private func shellQuote(_ value: String) -> String {
@@ -245,22 +280,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func changeSetting(enabled: Bool) throws {
-        if !helperCommand(["--ping"]) { try installHelper() }
-        guard helperCommand([enabled ? "--enable" : "--disable"]) else {
-            throw HelperError("The helper did not respond to the power-setting request.")
+        let request = enabled ? HelperRequest.enable : .disable
+        // Generous, because the helper only answers once pmset has finished.
+        var reply = sendToHelper(request, timeout: 30)
+        if reply == .unreachable {
+            try installHelper()
+            reply = sendToHelper(request, timeout: 30)
         }
-    }
-
-    private func helperCommand(_ arguments: [String]) -> Bool {
-        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchServices/CupkeeperHelper")
-        let process = Process()
-        process.executableURL = helper
-        process.arguments = arguments
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch { return false }
+        switch reply {
+        case .done: return
+        case .failed: throw HelperError("macOS rejected the change to the sleep setting.")
+        case .unreachable: throw HelperError("The helper did not respond to the power-setting request.")
+        case .timedOut:
+            // The change may have gone through without an answer, so trust the setting itself.
+            guard readSleepState() == (enabled ? .enabled : .disabled) else {
+                throw HelperError("The helper took too long to answer. Try again, or choose Update Privileged Helper… from the menu.")
+            }
+        }
     }
 
     private func installHelper() throws {
@@ -268,14 +304,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let helper = contents.appendingPathComponent("Library/LaunchServices/CupkeeperHelper").path
         let launchDaemon = contents.appendingPathComponent("Library/LaunchDaemons/app.cupkeeper.helper.plist").path
         guard FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: launchDaemon) else {
-            throw HelperError("This copy of Cupkeeper is missing its bundled helper. Open the latest build at \(Bundle.main.bundleURL.path).")
+            throw HelperError("Cupkeeper can't find its bundled helper. If you moved the app, quit it and open it again from its new location.")
         }
         guard let checksums = bundledChecksums() else {
             throw HelperError("This copy of Cupkeeper can't verify its bundled helper. Build it with build-app.sh.")
         }
         try runAsAdministrator(installScript(helper: helper, launchDaemon: launchDaemon, checksums: checksums))
         for _ in 0..<20 {
-            if helperCommand(["--ping"]) { return }
+            if sendToHelper(.ping, timeout: 2) == .done { return }
             Thread.sleep(forTimeInterval: 0.25)
         }
         throw HelperError("macOS accepted the install command, but the helper did not answer after 5 seconds. Check the LaunchDaemon status.")
@@ -284,7 +320,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private func uninstallHelper() throws {
         let daemonPath = installedDaemonPath
         let helperPath = installedHelperPath
-        try runAsAdministrator("/usr/bin/pmset -a disablesleep 0 && { /bin/launchctl bootout system \(daemonPath) >/dev/null 2>&1 || true; /bin/rm -f \(daemonPath) \(helperPath) /var/run/cupkeeper.sock; }")
+        try runAsAdministrator("/usr/bin/pmset -a disablesleep 0 && { /bin/launchctl bootout system \(daemonPath) >/dev/null 2>&1 || true; /bin/rm -f \(daemonPath) \(helperPath) \(helperSocketPath); }")
     }
 
     private func runAsAdministrator(_ command: String) throws {
