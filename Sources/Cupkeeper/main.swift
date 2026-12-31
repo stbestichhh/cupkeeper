@@ -42,6 +42,13 @@ private func parseSleepState(_ text: String) -> SleepState {
     return .disabled
 }
 
+/// Runs `work` on the main thread, even while earlier work is waiting in an alert or in AppKit's quit loop.
+/// DispatchQueue.main would hold it back until that earlier work returned.
+private func onMain(_ work: @escaping () -> Void) {
+    RunLoop.main.perform(inModes: [.common], block: work)
+    CFRunLoopWakeUp(CFRunLoopGetMain())
+}
+
 private enum HelperRequest: Character {
     case ping = "P", enable = "1", disable = "0"
 }
@@ -275,7 +282,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             var state = SleepState.unknown
             var failure: Error?
             do { state = try work() } catch { failure = error; state = readSleepState() }
-            DispatchQueue.main.async { [state, failure] in
+            onMain { [state, failure] in
                 self.isRunningCommand = false
                 self.statusView.isBusy = false
                 self.sleepState = state
@@ -362,7 +369,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let commandCount = commandCount
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let state = readSleepState()
-            DispatchQueue.main.async {
+            onMain {
                 // A command that started after this read knows the setting better.
                 guard let self, self.commandCount == commandCount else { return }
                 self.sleepState = state
