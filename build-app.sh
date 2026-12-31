@@ -21,8 +21,10 @@ for ARCH in arm64 x86_64; do
 done
 /usr/bin/lipo -create "$ROOT/build/Cupkeeper.arm64" "$ROOT/build/Cupkeeper.x86_64" -output "$APP/Contents/MacOS/Cupkeeper"
 for SIZE in 16 32 128 256 512; do
-    /usr/bin/sips -z "$SIZE" "$SIZE" "$ROOT/Resources/Cupkeeper.png" --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
     /usr/bin/sips -z "$((SIZE * 2))" "$((SIZE * 2))" "$ROOT/Resources/Cupkeeper.png" --out "$ICONSET/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
+done
+for SIZE in 128 256 512; do
+    /usr/bin/sips -z "$SIZE" "$SIZE" "$ROOT/Resources/Cupkeeper.png" --out "$ICONSET/icon_${SIZE}x${SIZE}.png" >/dev/null
 done
 /usr/bin/iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Cupkeeper.icns"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
