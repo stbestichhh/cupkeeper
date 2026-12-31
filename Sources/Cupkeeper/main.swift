@@ -112,8 +112,8 @@ private func installScript(helper: String, launchDaemon: String, checksums: (hel
     [ -d "$tools" ] || /usr/bin/install -d -o root -g wheel -m 1755 "$tools"
     staging=$(/usr/bin/mktemp -d "$tools/.cupkeeper.XXXXXX")
     trap '/bin/rm -rf "$staging"' EXIT
-    /usr/bin/install -o root -g wheel -m 755 \(shellQuote(helper)) "$staging/helper"
-    /usr/bin/install -o root -g wheel -m 644 \(shellQuote(launchDaemon)) "$staging/daemon.plist"
+    /bin/cat \(shellQuote(helper)) > "$staging/helper"
+    /bin/cat \(shellQuote(launchDaemon)) > "$staging/daemon.plist"
     [ "$(checksum "$staging/helper")" = \(checksums.helper) ] || fail "The bundled helper was changed after Cupkeeper was built, so it was not installed."
     [ "$(checksum "$staging/daemon.plist")" = \(checksums.launchDaemon) ] || fail "The bundled helper settings were changed after Cupkeeper was built, so the helper was not installed."
     for uid in \(users.map(String.init).joined(separator: " ")); do
@@ -127,7 +127,7 @@ private func installScript(helper: String, launchDaemon: String, checksums: (hel
         [ "$tries" -lt 40 ] || fail "The previous helper is still shutting down. Try again in a moment."
         /bin/sleep 0.25
     done
-    /bin/mv -f "$staging/helper" \(installedHelperPath)
+    /usr/bin/install -o root -g wheel -m 755 "$staging/helper" \(installedHelperPath)
     /usr/bin/install -o root -g wheel -m 644 "$staging/daemon.plist" \(installedDaemonPath)
     tries=0
     until output=$(/bin/launchctl bootstrap system \(installedDaemonPath) 2>&1); do
