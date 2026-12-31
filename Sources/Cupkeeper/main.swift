@@ -40,6 +40,23 @@ private func parseSleepState(_ text: String) -> SleepState {
     return .disabled
 }
 
+private func shellQuote(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+private func installScript(helper: String, launchDaemon: String) -> String {
+    """
+    set -e
+    tools=/Library/PrivilegedHelperTools
+    [ -d "$tools" ] || /usr/bin/install -d -o root -g wheel -m 1755 "$tools"
+    /bin/launchctl bootout system/app.cupkeeper.helper >/dev/null 2>&1 || true
+    /usr/bin/install -o root -g wheel -m 755 \(shellQuote(helper)) \(installedHelperPath)
+    /usr/bin/install -o root -g wheel -m 644 \(shellQuote(launchDaemon)) \(installedDaemonPath)
+    /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(getuid()) \(installedDaemonPath)
+    /bin/launchctl bootstrap system \(installedDaemonPath)
+    """
+}
+
 @main
 private struct CupkeeperApp {
     static func main() {
@@ -219,11 +236,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: launchDaemon) else {
             throw HelperError("This copy of Cupkeeper is missing its bundled helper. Open the latest build at \(Bundle.main.bundleURL.path).")
         }
-        func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let daemonPath = installedDaemonPath
-        let allowedUID = String(getuid())
-        let command = "/bin/launchctl bootout system \(quote(daemonPath)) >/dev/null 2>&1 || true; /usr/bin/install -o root -g wheel -m 755 \(quote(helper)) \(quote(installedHelperPath)) && /usr/bin/install -o root -g wheel -m 644 \(quote(launchDaemon)) \(quote(daemonPath)) && /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(allowedUID) \(quote(daemonPath)) && /bin/launchctl bootstrap system \(quote(daemonPath))"
-        try runAsAdministrator(command)
+        try runAsAdministrator(installScript(helper: helper, launchDaemon: launchDaemon))
         for _ in 0..<20 {
             if helperCommand(["--ping"]) { return }
             Thread.sleep(forTimeInterval: 0.25)
