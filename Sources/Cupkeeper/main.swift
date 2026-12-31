@@ -71,10 +71,23 @@ private func installScript(helper: String, launchDaemon: String, checksums: (hel
     [ "$(checksum "$staging/helper")" = \(checksums.helper) ] || fail "The bundled helper was changed after Cupkeeper was built, so it was not installed."
     [ "$(checksum "$staging/daemon.plist")" = \(checksums.launchDaemon) ] || fail "The bundled helper settings were changed after Cupkeeper was built, so the helper was not installed."
     /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(getuid()) "$staging/daemon.plist"
-    /bin/launchctl bootout system/app.cupkeeper.helper >/dev/null 2>&1 || true
+    service=system/app.cupkeeper.helper
+    /bin/launchctl bootout "$service" >/dev/null 2>&1 || true
+    # bootout can return before the old helper is gone, and bootstrap fails until it is.
+    tries=0
+    while /bin/launchctl print "$service" >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 40 ] || fail "The previous helper is still shutting down. Try again in a moment."
+        /bin/sleep 0.25
+    done
     /bin/mv -f "$staging/helper" \(installedHelperPath)
     /usr/bin/install -o root -g wheel -m 644 "$staging/daemon.plist" \(installedDaemonPath)
-    /bin/launchctl bootstrap system \(installedDaemonPath)
+    tries=0
+    until output=$(/bin/launchctl bootstrap system \(installedDaemonPath) 2>&1); do
+        tries=$((tries + 1))
+        [ "$tries" -lt 5 ] || fail "$output"
+        /bin/sleep 1
+    done
     """
 }
 
