@@ -57,6 +57,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sleepState: SleepState = .unknown
     private var isRunningCommand = false { didSet { if isRunningCommand { commandCount += 1 } } }
     private var commandCount = 0
+    private var isQuitting = false
     /// Checked on disk, because a cancelled or failed command says nothing about whether the helper is there.
     private var helperInstalled: Bool {
         [installedHelperPath, installedDaemonPath].contains { FileManager.default.fileExists(atPath: $0) }
@@ -72,8 +73,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !isRunningCommand else { return .terminateCancel }
-        resetBeforeQuitting()
+        guard !isQuitting else { return .terminateCancel }
+        isQuitting = true
+        // A command that is still running starts the reset when it finishes.
+        if !isRunningCommand { resetBeforeQuitting() }
         return .terminateLater
     }
 
@@ -83,8 +86,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             if readSleepState() != .disabled { try self.changeSetting(enabled: false) }
             return .disabled
         }, completion: { error in
-            let canQuit = self.sleepState == .disabled || self.confirmQuit(after: error)
-            NSApp.reply(toApplicationShouldTerminate: canQuit)
+            self.isQuitting = self.sleepState == .disabled || self.confirmQuit(after: error)
+            NSApp.reply(toApplicationShouldTerminate: self.isQuitting)
         })
     }
 
@@ -181,7 +184,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.statusView.isBusy = false
                 self.sleepState = state
                 self.updateStatusItem()
-                if let completion { completion(failure) } else if let failure { self.showHelperFailure(failure) }
+                if let completion { return completion(failure) }
+                // Checked before the alert, because a quit requested while it is open starts its own reset.
+                let quitIsWaiting = self.isQuitting
+                if let failure { self.showHelperFailure(failure) }
+                if quitIsWaiting { self.resetBeforeQuitting() }
             }
         }
     }
