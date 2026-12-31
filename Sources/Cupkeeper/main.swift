@@ -90,10 +90,20 @@ private func bundledChecksums() -> (helper: String, launchDaemon: String)? {
     return (String(sums[0]), String(sums[1]))
 }
 
+/// Accounts that may use the helper: the ones already approved, plus this one.
+private func approvedUsers() -> [uid_t] {
+    let plist = FileManager.default.contents(atPath: installedDaemonPath)
+        .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) } as? [String: Any]
+    let arguments = plist?["ProgramArguments"] as? [String] ?? []
+    return Set(arguments.dropFirst(2).compactMap { uid_t($0) } + [getuid()]).sorted()
+}
+
 /// The app bundle is writable by the user, so the files are copied into a root-only directory
 /// and checked there, where nothing running as the user can swap them.
-private func installScript(helper: String, launchDaemon: String, checksums: (helper: String, launchDaemon: String)) -> String {
-    """
+private func installScript(helper: String, launchDaemon: String, checksums: (helper: String, launchDaemon: String), users: [uid_t]) -> String {
+    let arguments = [installedHelperPath, "--daemon"] + users.map(String.init)
+    let argumentsJSON = "[" + arguments.map { "\"\($0)\"" }.joined(separator: ",") + "]"
+    return """
     set -e
     fail() { echo "$1" >&2; exit 1; }
     checksum() { /usr/bin/env -i /usr/bin/shasum -a 256 < "$1" | /usr/bin/cut -c 1-64; }
@@ -105,7 +115,7 @@ private func installScript(helper: String, launchDaemon: String, checksums: (hel
     /usr/bin/install -o root -g wheel -m 644 \(shellQuote(launchDaemon)) "$staging/daemon.plist"
     [ "$(checksum "$staging/helper")" = \(checksums.helper) ] || fail "The bundled helper was changed after Cupkeeper was built, so it was not installed."
     [ "$(checksum "$staging/daemon.plist")" = \(checksums.launchDaemon) ] || fail "The bundled helper settings were changed after Cupkeeper was built, so the helper was not installed."
-    /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(getuid()) "$staging/daemon.plist"
+    /usr/bin/plutil -replace ProgramArguments -json '\(argumentsJSON)' "$staging/daemon.plist"
     service=system/app.cupkeeper.helper
     /bin/launchctl bootout "$service" >/dev/null 2>&1 || true
     # bootout can return before the old helper is gone, and bootstrap fails until it is.
@@ -309,7 +319,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let checksums = bundledChecksums() else {
             throw HelperError("This copy of Cupkeeper can't verify its bundled helper. Build it with build-app.sh.")
         }
-        try runAsAdministrator(installScript(helper: helper, launchDaemon: launchDaemon, checksums: checksums))
+        try runAsAdministrator(installScript(helper: helper, launchDaemon: launchDaemon, checksums: checksums, users: approvedUsers()))
         for _ in 0..<20 {
             if sendToHelper(.ping, timeout: 2) == .done { return }
             Thread.sleep(forTimeInterval: 0.25)
