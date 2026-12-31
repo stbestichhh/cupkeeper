@@ -8,6 +8,30 @@ private enum SleepState {
     case unknown
 }
 
+/// Reads the live setting from pmset. This blocks, so call it off the main thread.
+private func readSleepState() -> SleepState {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+    process.arguments = ["-g"]
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    do { try process.run() } catch { return .unknown }
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { return .unknown }
+    return parseSleepState(String(decoding: data, as: UTF8.self))
+}
+
+/// pmset leaves out the SleepDisabled line until the setting is first changed, so no line means off.
+private func parseSleepState(_ text: String) -> SleepState {
+    for line in text.split(whereSeparator: \.isNewline) {
+        let parts = line.split(whereSeparator: \.isWhitespace)
+        if parts.first == "SleepDisabled" { return parts.dropFirst().first == "1" ? .enabled : .disabled }
+    }
+    return .disabled
+}
+
 @main
 private struct CupkeeperApp {
     static func main() {
@@ -247,32 +271,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshState() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-            process.arguments = ["-g", "custom"]
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardError = Pipe()
-            do {
-                try process.run()
-                process.waitUntilExit()
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                let text = String(decoding: data, as: UTF8.self)
-                let values = text.split(whereSeparator: \.isNewline).compactMap { line -> Int? in
-                    let parts = line.split(whereSeparator: \.isWhitespace)
-                    guard parts.first == "disablesleep", let value = parts.dropFirst().first else { return nil }
-                    return Int(value)
-                }
-                let state: SleepState = values.isEmpty ? .disabled : (values.allSatisfy { $0 == 1 } ? .enabled : .disabled)
-                DispatchQueue.main.async {
-                    self?.sleepState = state
-                    self?.updateStatusItem()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.sleepState = .unknown
-                    self?.updateStatusItem()
-                }
+            let state = readSleepState()
+            DispatchQueue.main.async {
+                self?.sleepState = state
+                self?.updateStatusItem()
             }
         }
     }
