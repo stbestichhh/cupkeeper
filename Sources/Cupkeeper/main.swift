@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Darwin
+import IOKit.pwr_mgt
 import MachO
 
 private let installedHelperPath = "/Library/PrivilegedHelperTools/app.cupkeeper.helper"
@@ -151,6 +152,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isRunningCommand = false { didSet { if isRunningCommand { commandCount += 1 } } }
     private var commandCount = 0
     private var isQuitting = false
+    private var displayAssertion = IOPMAssertionID(kIOPMNullAssertionID)
     private var helperInstalled: Bool {
         [installedHelperPath, installedDaemonPath].contains { FileManager.default.fileExists(atPath: $0) }
     }
@@ -359,7 +361,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func keepDisplayAwake(_ awake: Bool) {
+        let isHeld = displayAssertion != IOPMAssertionID(kIOPMNullAssertionID)
+        guard awake != isHeld else { return }
+        if awake {
+            IOPMAssertionCreateWithName(
+                kIOPMAssertPreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Cupkeeper sleep prevention is on" as CFString,
+                &displayAssertion
+            )
+        } else {
+            IOPMAssertionRelease(displayAssertion)
+            displayAssertion = IOPMAssertionID(kIOPMNullAssertionID)
+        }
+    }
+
     private func updateStatusItem() {
+        keepDisplayAwake(sleepState == .enabled)
         statusView.state = sleepState
         switch sleepState {
         case .enabled: statusItem.button?.toolTip = "Cupkeeper: sleep prevention on"

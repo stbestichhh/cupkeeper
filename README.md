@@ -1,6 +1,6 @@
 # Cupkeeper
 
-Cupkeeper is a small, native macOS menu-bar app for toggling `disablesleep`.
+Cupkeeper is a small, native macOS menu-bar app that keeps your Mac and its display awake.
 
 ## Build and launch
 
@@ -12,6 +12,8 @@ open build/Cupkeeper.app
 ```
 
 Left-click the cup for **Enable**, **Disable**, helper installation, and **Exit**. Right-click toggles the current state. The first state change installs a small privileged launchd helper and asks macOS for administrator authorization. Later state changes use the helper to run the matching `pmset -a disablesleep` command without another prompt. The helper accepts only enable, disable, and status requests, and only from accounts that an administrator has approved. Each other account on the Mac is asked once, the first time it changes the setting. The cup is filled while sleep prevention is on and dimmed while it is off.
+
+`disablesleep` only covers the system, so while sleep prevention is on, Cupkeeper also holds a macOS power assertion that stops the display from sleeping when idle. macOS releases it when the app exits, even after a crash.
 
 Before installing the helper, Cupkeeper checks it against checksums that `build-app.sh` links into the app. This catches a swapped helper, but not a replaced app: the build isn't signed with a Developer ID, so only install the helper from a copy you built yourself.
 
