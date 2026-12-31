@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Darwin
+import MachO
 
 private let installedHelperPath = "/Library/PrivilegedHelperTools/app.cupkeeper.helper"
 private let installedDaemonPath = "/Library/LaunchDaemons/app.cupkeeper.helper.plist"
@@ -44,15 +45,35 @@ private func shellQuote(_ value: String) -> String {
     "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
-private func installScript(helper: String, launchDaemon: String) -> String {
+/// SHA-256 sums of the bundled helper and its launchd plist. build-app.sh links them into this binary.
+private func bundledChecksums() -> (helper: String, launchDaemon: String)? {
+    let header = #dsohandle.assumingMemoryBound(to: mach_header_64.self)
+    var size: UInt = 0
+    guard let bytes = getsectiondata(header, "__TEXT", "__helper_sums", &size) else { return nil }
+    let sums = String(decoding: UnsafeBufferPointer(start: bytes, count: Int(size)), as: UTF8.self).split(separator: "\n")
+    guard sums.count == 2, sums.allSatisfy({ $0.count == 64 && $0.allSatisfy(\.isHexDigit) }) else { return nil }
+    return (String(sums[0]), String(sums[1]))
+}
+
+/// The app bundle is writable by the user, so the files are copied into a root-only directory
+/// and checked there, where nothing running as the user can swap them.
+private func installScript(helper: String, launchDaemon: String, checksums: (helper: String, launchDaemon: String)) -> String {
     """
     set -e
+    fail() { echo "$1" >&2; exit 1; }
+    checksum() { /usr/bin/env -i /usr/bin/shasum -a 256 < "$1" | /usr/bin/cut -c 1-64; }
     tools=/Library/PrivilegedHelperTools
     [ -d "$tools" ] || /usr/bin/install -d -o root -g wheel -m 1755 "$tools"
+    staging=$(/usr/bin/mktemp -d "$tools/.cupkeeper.XXXXXX")
+    trap '/bin/rm -rf "$staging"' EXIT
+    /usr/bin/install -o root -g wheel -m 755 \(shellQuote(helper)) "$staging/helper"
+    /usr/bin/install -o root -g wheel -m 644 \(shellQuote(launchDaemon)) "$staging/daemon.plist"
+    [ "$(checksum "$staging/helper")" = \(checksums.helper) ] || fail "The bundled helper was changed after Cupkeeper was built, so it was not installed."
+    [ "$(checksum "$staging/daemon.plist")" = \(checksums.launchDaemon) ] || fail "The bundled helper settings were changed after Cupkeeper was built, so the helper was not installed."
+    /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(getuid()) "$staging/daemon.plist"
     /bin/launchctl bootout system/app.cupkeeper.helper >/dev/null 2>&1 || true
-    /usr/bin/install -o root -g wheel -m 755 \(shellQuote(helper)) \(installedHelperPath)
-    /usr/bin/install -o root -g wheel -m 644 \(shellQuote(launchDaemon)) \(installedDaemonPath)
-    /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(getuid()) \(installedDaemonPath)
+    /bin/mv -f "$staging/helper" \(installedHelperPath)
+    /usr/bin/install -o root -g wheel -m 644 "$staging/daemon.plist" \(installedDaemonPath)
     /bin/launchctl bootstrap system \(installedDaemonPath)
     """
 }
@@ -236,7 +257,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: launchDaemon) else {
             throw HelperError("This copy of Cupkeeper is missing its bundled helper. Open the latest build at \(Bundle.main.bundleURL.path).")
         }
-        try runAsAdministrator(installScript(helper: helper, launchDaemon: launchDaemon))
+        guard let checksums = bundledChecksums() else {
+            throw HelperError("This copy of Cupkeeper can't verify its bundled helper. Build it with build-app.sh.")
+        }
+        try runAsAdministrator(installScript(helper: helper, launchDaemon: launchDaemon, checksums: checksums))
         for _ in 0..<20 {
             if helperCommand(["--ping"]) { return }
             Thread.sleep(forTimeInterval: 0.25)
