@@ -50,7 +50,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var statusView: StatusItemView!
     private var sleepState: SleepState = .unknown
-    private var isRunningCommand = false
+    private var isRunningCommand = false { didSet { if isRunningCommand { commandCount += 1 } } }
+    private var commandCount = 0
     /// Checked on disk, because a cancelled or failed command says nothing about whether the helper is there.
     private var helperInstalled: Bool {
         [installedHelperPath, installedDaemonPath].contains { FileManager.default.fileExists(atPath: $0) }
@@ -269,11 +270,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshState() {
+        let commandCount = commandCount
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let state = readSleepState()
             DispatchQueue.main.async {
-                self?.sleepState = state
-                self?.updateStatusItem()
+                // A command that started after this read knows the setting better.
+                guard let self, self.commandCount == commandCount else { return }
+                self.sleepState = state
+                self.updateStatusItem()
             }
         }
     }
