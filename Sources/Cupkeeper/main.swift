@@ -11,6 +11,11 @@ private enum SleepState {
     case unknown
 }
 
+private struct HelperError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
 /// Reads the live setting from pmset. This blocks, so call it off the main thread.
 private func readSleepState() -> SleepState {
     let process = Process()
@@ -56,7 +61,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var helperInstalled: Bool {
         [installedHelperPath, installedDaemonPath].contains { FileManager.default.fileExists(atPath: $0) }
     }
-    private var helperFailureDetails = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -71,15 +75,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard sleepState != .disabled else { return .terminateNow }
         guard !isRunningCommand else { return .terminateCancel }
 
-        runSettingChange(enabled: false) { succeeded in
-            if !succeeded {
+        runSettingChange(enabled: false) { error in
+            if error != nil {
                 let alert = NSAlert()
                 alert.messageText = "Cupkeeper couldn't turn sleep prevention off"
                 alert.informativeText = "The app will stay open. Check that the privileged helper is installed, then try Exit again."
                 alert.alertStyle = .warning
                 alert.runModal()
             }
-            sender.reply(toApplicationShouldTerminate: succeeded)
+            sender.reply(toApplicationShouldTerminate: error == nil)
         }
         return .terminateLater
     }
@@ -119,76 +123,62 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func installHelperFromMenu() {
-        guard !isRunningCommand else { return }
-        isRunningCommand = true
-        statusView.isBusy = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let success = self?.installHelper() ?? false
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isRunningCommand = false
-                self.statusView.isBusy = false
-                if !success {
-                    self.showHelperFailure()
-                }
-            }
+        runCommand {
+            try self.installHelper()
+            return readSleepState()
         }
     }
 
     @objc private func uninstallHelperFromMenu() {
-        guard !isRunningCommand else { return }
-        isRunningCommand = true
-        statusView.isBusy = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let success = self?.uninstallHelper() ?? false
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isRunningCommand = false
-                self.statusView.isBusy = false
-                if success {
-                    self.sleepState = .disabled
-                    self.updateStatusItem()
-                } else {
-                    self.showHelperFailure()
-                }
-            }
+        runCommand {
+            try self.uninstallHelper()
+            return .disabled
         }
     }
 
     private func toggleSleepPrevention() {
-        guard !isRunningCommand else { return }
         switch sleepState {
-        case .enabled:
-            disableSleepPrevention()
-        case .disabled, .unknown:
-            enableSleepPrevention()
+        case .enabled: disableSleepPrevention()
+        case .disabled: enableSleepPrevention()
+        case .unknown:
+            // Don't guess: read the setting again, and let the user pick from the menu if that fails too.
+            refreshState {
+                if self.sleepState == .unknown { self.showMenu() } else { self.toggleSleepPrevention() }
+            }
         }
     }
 
-    private func runSettingChange(enabled: Bool, completion: ((Bool) -> Void)? = nil) {
+    private func runSettingChange(enabled: Bool, completion: ((Error?) -> Void)? = nil) {
+        runCommand({
+            try self.changeSetting(enabled: enabled)
+            return enabled ? .enabled : .disabled
+        }, completion: completion)
+    }
+
+    /// Runs blocking helper work off the main thread. `work` returns the setting it left behind;
+    /// if it fails, the real setting is read again. Failures are shown unless `completion` takes them.
+    private func runCommand(_ work: @escaping () throws -> SleepState, completion: ((Error?) -> Void)? = nil) {
         guard !isRunningCommand else { return }
         isRunningCommand = true
         statusView.isBusy = true
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var success = self?.helperCommand(["--ping"]) ?? false
-            if !success { success = self?.installHelper() ?? false }
-            if success { success = self?.helperCommand([enabled ? "--enable" : "--disable"]) ?? false }
-            DispatchQueue.main.async {
-                guard let self else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var state = SleepState.unknown
+            var failure: Error?
+            do { state = try work() } catch { failure = error; state = readSleepState() }
+            DispatchQueue.main.async { [state, failure] in
                 self.isRunningCommand = false
                 self.statusView.isBusy = false
-                if success {
-                    self.helperFailureDetails = ""
-                    self.sleepState = enabled ? .enabled : .disabled
-                } else {
-                    self.sleepState = .unknown
-                    if self.helperFailureDetails.isEmpty { self.helperFailureDetails = "The helper did not respond to the power-setting request." }
-                    self.showHelperFailure()
-                }
+                self.sleepState = state
                 self.updateStatusItem()
-                completion?(success)
+                if let completion { completion(failure) } else if let failure { self.showHelperFailure(failure) }
             }
+        }
+    }
+
+    private func changeSetting(enabled: Bool) throws {
+        if !helperCommand(["--ping"]) { try installHelper() }
+        guard helperCommand([enabled ? "--enable" : "--disable"]) else {
+            throw HelperError("The helper did not respond to the power-setting request.")
         }
     }
 
@@ -204,72 +194,57 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch { return false }
     }
 
-    private func installHelper() -> Bool {
+    private func installHelper() throws {
         let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
         let helper = contents.appendingPathComponent("Library/LaunchServices/CupkeeperHelper").path
         let launchDaemon = contents.appendingPathComponent("Library/LaunchDaemons/app.cupkeeper.helper.plist").path
         guard FileManager.default.isExecutableFile(atPath: helper), FileManager.default.fileExists(atPath: launchDaemon) else {
-            helperFailureDetails = "This copy of Cupkeeper is missing its bundled helper. Open the latest build at \(Bundle.main.bundleURL.path)."
-            return false
+            throw HelperError("This copy of Cupkeeper is missing its bundled helper. Open the latest build at \(Bundle.main.bundleURL.path).")
         }
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let daemonPath = installedDaemonPath
         let allowedUID = String(getuid())
         let command = "/bin/launchctl bootout system \(quote(daemonPath)) >/dev/null 2>&1 || true; /usr/bin/install -o root -g wheel -m 755 \(quote(helper)) \(quote(installedHelperPath)) && /usr/bin/install -o root -g wheel -m 644 \(quote(launchDaemon)) \(quote(daemonPath)) && /usr/bin/plutil -replace Sockets.CupkeeperSocket.SockPathOwner -integer \(allowedUID) \(quote(daemonPath)) && /bin/launchctl bootstrap system \(quote(daemonPath))"
+        try runAsAdministrator(command)
+        for _ in 0..<20 {
+            if helperCommand(["--ping"]) { return }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        throw HelperError("macOS accepted the install command, but the helper did not answer after 5 seconds. Check the LaunchDaemon status.")
+    }
+
+    private func uninstallHelper() throws {
+        let daemonPath = installedDaemonPath
+        let helperPath = installedHelperPath
+        try runAsAdministrator("/usr/bin/pmset -a disablesleep 0 && { /bin/launchctl bootout system \(daemonPath) >/dev/null 2>&1 || true; /bin/rm -f \(daemonPath) \(helperPath) /var/run/cupkeeper.sock; }")
+    }
+
+    private func runAsAdministrator(_ command: String) throws {
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", "do shell script \"\(escaped)\" with administrator privileges"]
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
-        process.standardOutput = errorPipe
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let output = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            if process.terminationStatus != 0 {
-                helperFailureDetails = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                if helperFailureDetails.isEmpty { helperFailureDetails = "macOS did not complete helper installation." }
-                return false
-            }
-            for _ in 0..<20 {
-                if helperCommand(["--ping"]) { helperFailureDetails = ""; return true }
-                Thread.sleep(forTimeInterval: 0.25)
-            }
-            helperFailureDetails = "macOS accepted the install command, but the helper did not answer after 5 seconds. Check the LaunchDaemon status."
-            return false
-        } catch {
-            helperFailureDetails = error.localizedDescription
-            return false
+        let output = Pipe()
+        process.standardError = output
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let details = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw HelperError(details.isEmpty ? "macOS did not complete the administrator command." : details)
         }
     }
 
-    private func uninstallHelper() -> Bool {
-        let daemonPath = installedDaemonPath
-        let helperPath = installedHelperPath
-        let command = "/usr/bin/pmset -a disablesleep 0 && { /bin/launchctl bootout system \(daemonPath) >/dev/null 2>&1 || true; /bin/rm -f \(daemonPath) \(helperPath) /var/run/cupkeeper.sock; }"
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "do shell script \"\(escaped)\" with administrator privileges"]
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch { return false }
-    }
-
-    private func showHelperFailure() {
+    private func showHelperFailure(_ error: Error) {
         let alert = NSAlert()
         alert.messageText = "Cupkeeper couldn't reach its privileged helper"
-        alert.informativeText = helperFailureDetails.isEmpty
-            ? "Install the helper from the menu and approve the macOS administrator prompt, then try again."
-            : helperFailureDetails
+        alert.informativeText = error.localizedDescription
         alert.alertStyle = .warning
         alert.runModal()
     }
 
-    private func refreshState() {
+    private func refreshState(completion: (() -> Void)? = nil) {
         let commandCount = commandCount
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let state = readSleepState()
@@ -278,6 +253,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.commandCount == commandCount else { return }
                 self.sleepState = state
                 self.updateStatusItem()
+                completion?()
             }
         }
     }
