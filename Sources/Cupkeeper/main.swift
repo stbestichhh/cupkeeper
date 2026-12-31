@@ -72,20 +72,31 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard sleepState != .disabled else { return .terminateNow }
         guard !isRunningCommand else { return .terminateCancel }
-
-        runSettingChange(enabled: false) { error in
-            if error != nil {
-                let alert = NSAlert()
-                alert.messageText = "Cupkeeper couldn't turn sleep prevention off"
-                alert.informativeText = "The app will stay open. Check that the privileged helper is installed, then try Exit again."
-                alert.alertStyle = .warning
-                alert.runModal()
-            }
-            sender.reply(toApplicationShouldTerminate: error == nil)
-        }
+        resetBeforeQuitting()
         return .terminateLater
+    }
+
+    /// Turns sleep prevention off if it is really on, then lets the app quit.
+    private func resetBeforeQuitting() {
+        runCommand({
+            if readSleepState() != .disabled { try self.changeSetting(enabled: false) }
+            return .disabled
+        }, completion: { error in
+            let canQuit = self.sleepState == .disabled || self.confirmQuit(after: error)
+            NSApp.reply(toApplicationShouldTerminate: canQuit)
+        })
+    }
+
+    private func confirmQuit(after error: Error?) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Cupkeeper couldn't turn sleep prevention off"
+        alert.informativeText = [error?.localizedDescription, "If you quit now, this Mac won't sleep until you turn the setting off."]
+            .compactMap { $0 }.joined(separator: "\n\n")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Keep Open")
+        alert.addButton(withTitle: "Quit Anyway")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     private func showMenu() {
@@ -148,11 +159,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runSettingChange(enabled: Bool, completion: ((Error?) -> Void)? = nil) {
-        runCommand({
+    private func runSettingChange(enabled: Bool) {
+        runCommand {
             try self.changeSetting(enabled: enabled)
             return enabled ? .enabled : .disabled
-        }, completion: completion)
+        }
     }
 
     /// Runs blocking helper work off the main thread. `work` returns the setting it left behind;
