@@ -31,6 +31,10 @@ static int set_sleep_prevention(int enabled) {
 }
 
 static void handle_client(int fd) {
+    // Clients are served one at a time, so a silent one must not hold up the rest.
+    struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     char request = 0;
     ssize_t count = read(fd, &request, 1);
     char response = '0';
